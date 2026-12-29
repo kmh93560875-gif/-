@@ -1706,7 +1706,10 @@ async function startServer() {
     const typeFilter = typeof req.query.type === 'string' ? req.query.type : 'all';
     const sort = typeof req.query.sort === 'string' ? req.query.sort : 'date_desc';
 
-    let items = [...db.files];
+    let items = db.files.filter((f) => {
+      const fp = resolveInside(STORAGE_ROOT, f.diskName);
+      return Boolean(fp && fs.existsSync(fp));
+    });
     if (folderId) {
       if (recursive) {
         const ids = collectDescendantFolderIds(folderId);

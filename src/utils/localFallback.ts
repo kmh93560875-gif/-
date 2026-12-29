@@ -8,8 +8,10 @@ const AUDIT_KEY = 'mpc_local_audit_v1';
 const LOCK_KEY = 'mpc_local_lock_v1';
 
 const IDB_NAME = 'mpc_local_cloud_v1';
-const IDB_VERSION = 1;
-const IDB_STORE = 'blobs';
+const IDB_VERSION = 2;
+const IDB_BLOBS_STORE = 'blobs';
+const IDB_META_STORE = 'meta';
+const META_DOC_KEY = 'db_meta';
 
 // Default single-admin PBKDF2-SHA256 (100,000 iterations) verifier — no plaintext password in bundle
 const DEFAULT_USERNAME = 'gyu357';
@@ -55,6 +57,7 @@ const pendingUploads = new Map<string, PendingUpload>();
 const objectUrlCache = new Map<string, string>();
 const posterUrlCache = new Map<string, string>();
 let staticModeActive = false;
+let dbPromise: Promise<IDBDatabase> | null = null;
 
 try {
   staticModeActive = typeof window !== 'undefined' && window.sessionStorage.getItem(MODE_KEY) === '1';
@@ -74,6 +77,16 @@ export function enableStaticFallbackMode(): void {
     }
   } catch {
     // ignore storage restrictions
+  }
+}
+
+async function requestPersistentStorage(): Promise<void> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persist === 'function') {
+      await navigator.storage.persist();
+    }
+  } catch {
+    // non-fatal
   }
 }
 
@@ -141,11 +154,12 @@ function readJson<T>(key: string, fallback: T): T {
   }
 }
 
-function writeJson(key: string, value: unknown): void {
+function writeJson(key: string, value: unknown): boolean {
   try {
     window.localStorage.setItem(key, JSON.stringify(value));
+    return true;
   } catch {
-    // ignore quota errors
+    return false;
   }
 }
 
@@ -222,13 +236,9 @@ function appendLocalAudit(action: AuditEntry['action'], detail: string): void {
   writeJson(AUDIT_KEY, [entry, ...list].slice(0, 100));
 }
 
-function getLocalMeta(): LocalDbMeta {
-  const stored = readJson<LocalDbMeta | null>(DB_META_KEY, null);
-  if (stored && Array.isArray(stored.folders) && Array.isArray(stored.files)) {
-    return stored;
-  }
+function createInitialMeta(): LocalDbMeta {
   const now = new Date().toISOString();
-  const initial: LocalDbMeta = {
+  return {
     folders: [
       { id: 'f-photos', name: '01. 사진', description: '사진 파일', parentId: null, createdAt: now, updatedAt: now, itemCount: 0, subfolderCount: 0, totalSize: 0 },
       { id: 'f-videos', name: '02. 동영상', description: '동영상 파일', parentId: null, createdAt: now, updatedAt: now, itemCount: 0, subfolderCount: 0, totalSize: 0 },
@@ -238,45 +248,92 @@ function getLocalMeta(): LocalDbMeta {
       { id: 'f-private', name: '06. 개인 보관', description: '기타 파일', parentId: null, createdAt: now, updatedAt: now, itemCount: 0, subfolderCount: 0, totalSize: 0 },
     ],
     files: [],
-    storageLabel: '브라우저 로컬 저장소 (무제한 표시)',
+    storageLabel: '브라우저 로컬 저장소',
   };
-  writeJson(DB_META_KEY, initial);
-  return initial;
-}
-
-function saveLocalMeta(meta: LocalDbMeta): void {
-  writeJson(DB_META_KEY, meta);
 }
 
 function openBlobDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(IDB_NAME, IDB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains(IDB_STORE)) {
-        db.createObjectStore(IDB_STORE);
+      if (!db.objectStoreNames.contains(IDB_BLOBS_STORE)) {
+        db.createObjectStore(IDB_BLOBS_STORE);
+      }
+      if (!db.objectStoreNames.contains(IDB_META_STORE)) {
+        db.createObjectStore(IDB_META_STORE);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('IndexedDB 열기에 실패했습니다.'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error || new Error('브라우저 저장소(IndexedDB)를 열 수 없습니다.'));
+    };
   });
+  return dbPromise;
+}
+
+async function getLocalMeta(): Promise<LocalDbMeta> {
+  try {
+    const db = await openBlobDb();
+    const idbMeta = await new Promise<LocalDbMeta | null>((resolve) => {
+      const tx = db.transaction(IDB_META_STORE, 'readonly');
+      const req = tx.objectStore(IDB_META_STORE).get(META_DOC_KEY);
+      req.onsuccess = () => resolve((req.result as LocalDbMeta) || null);
+      req.onerror = () => resolve(null);
+    });
+    if (idbMeta && Array.isArray(idbMeta.folders) && Array.isArray(idbMeta.files)) {
+      return idbMeta;
+    }
+  } catch {
+    // fallback to localStorage migration
+  }
+
+  const legacy = readJson<LocalDbMeta | null>(DB_META_KEY, null);
+  const meta = legacy && Array.isArray(legacy.folders) && Array.isArray(legacy.files) ? legacy : createInitialMeta();
+  await saveLocalMeta(meta);
+  return meta;
+}
+
+async function saveLocalMeta(meta: LocalDbMeta): Promise<void> {
+  const db = await openBlobDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(IDB_META_STORE, 'readwrite');
+    tx.objectStore(IDB_META_STORE).put(meta, META_DOC_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('폴더·파일 목록 저장에 실패했습니다.'));
+  });
+  // Keep lightweight backup mirror when possible
+  writeJson(DB_META_KEY, meta);
 }
 
 async function putBlob(key: string, blob: Blob): Promise<void> {
   const db = await openBlobDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, 'readwrite');
-    tx.objectStore(IDB_STORE).put(blob, key);
+    const tx = db.transaction(IDB_BLOBS_STORE, 'readwrite');
+    tx.objectStore(IDB_BLOBS_STORE).put(blob, key);
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('파일 저장에 실패했습니다.'));
+    tx.onerror = () => reject(new Error('브라우저 저장 공간이 부족하거나 차단되어 파일을 저장하지 못했습니다.'));
+    tx.onabort = () => reject(new Error('파일 저장이 중단되었습니다. 저장 공간을 확인해 주세요.'));
   });
 }
 
 async function getBlob(key: string): Promise<Blob | null> {
   const db = await openBlobDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, 'readonly');
-    const req = tx.objectStore(IDB_STORE).get(key);
+    const tx = db.transaction(IDB_BLOBS_STORE, 'readonly');
+    const req = tx.objectStore(IDB_BLOBS_STORE).get(key);
     req.onsuccess = () => resolve((req.result as Blob) || null);
     req.onerror = () => reject(req.error || new Error('파일 불러오기에 실패했습니다.'));
   });
@@ -286,8 +343,8 @@ async function deleteBlob(key: string): Promise<void> {
   try {
     const db = await openBlobDb();
     await new Promise<void>((resolve) => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      tx.objectStore(IDB_STORE).delete(key);
+      const tx = db.transaction(IDB_BLOBS_STORE, 'readwrite');
+      tx.objectStore(IDB_BLOBS_STORE).delete(key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     });
@@ -309,20 +366,37 @@ function revokeCachedUrls(fileId: string): void {
   }
 }
 
-async function warmBlobUrls(files: Array<MediaItem & { blobKey: string }>): Promise<void> {
-  await Promise.all(
-    files.map(async (f) => {
-      if (objectUrlCache.has(f.id)) return;
-      try {
-        const blob = await getBlob(f.blobKey);
-        if (blob) {
-          objectUrlCache.set(f.id, URL.createObjectURL(blob));
-        }
-      } catch {
-        // ignore single missing blob
+async function warmAndVerifyFiles(meta: LocalDbMeta): Promise<Array<MediaItem & { blobKey: string }>> {
+  const valid: Array<MediaItem & { blobKey: string }> = [];
+  let removedAny = false;
+
+  for (const f of meta.files) {
+    if (objectUrlCache.has(f.id)) {
+      valid.push(f);
+      continue;
+    }
+    try {
+      const blob = await getBlob(f.blobKey);
+      if (blob) {
+        objectUrlCache.set(f.id, URL.createObjectURL(blob));
+        valid.push(f);
+      } else {
+        removedAny = true;
       }
-    })
-  );
+    } catch {
+      removedAny = true;
+    }
+  }
+
+  if (removedAny) {
+    meta.files = valid;
+    try {
+      await saveLocalMeta(meta);
+    } catch {
+      // ignore background cleanup error
+    }
+  }
+  return valid;
 }
 
 export function getLocalMediaUrl(fileId: string): string {
@@ -476,8 +550,9 @@ export async function handleLocalApiRequest<T = unknown>(
         failedAttempts: lock.failedAttempts,
       } as T;
     }
-    const meta = getLocalMeta();
-    await warmBlobUrls(meta.files);
+    void requestPersistentStorage();
+    const meta = await getLocalMeta();
+    await warmAndVerifyFiles(meta);
     return {
       authenticated: true,
       username: auth.username,
@@ -534,8 +609,9 @@ export async function handleLocalApiRequest<T = unknown>(
       expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
     });
     appendLocalAudit('login_success', '관리자 로그인 성공 (로컬 브라우저 모드)');
-    const meta = getLocalMeta();
-    await warmBlobUrls(meta.files);
+    void requestPersistentStorage();
+    const meta = await getLocalMeta();
+    await warmAndVerifyFiles(meta);
     return {
       authenticated: true,
       token,
@@ -614,7 +690,7 @@ export async function handleLocalApiRequest<T = unknown>(
   // ---- Folders ----
   if (pathname === '/api/folders' && method === 'GET') {
     requireLocalSession();
-    const meta = getLocalMeta();
+    const meta = await getLocalMeta();
     return { folders: buildFolderSummaries(meta) } as T;
   }
 
@@ -623,7 +699,7 @@ export async function handleLocalApiRequest<T = unknown>(
     const body = parseJsonBody(options.body);
     const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
     if (!name) throw makeError('폴더 이름을 입력해 주세요.', 400);
-    const meta = getLocalMeta();
+    const meta = await getLocalMeta();
     const now = new Date().toISOString();
     const parentId = typeof body.parentId === 'string' && body.parentId ? body.parentId : null;
     const folder: FolderItem = {
@@ -638,7 +714,7 @@ export async function handleLocalApiRequest<T = unknown>(
       totalSize: 0,
     };
     meta.folders.push(folder);
-    saveLocalMeta(meta);
+    await saveLocalMeta(meta);
     return { folder } as T;
   }
 
@@ -646,7 +722,7 @@ export async function handleLocalApiRequest<T = unknown>(
   if (folderMatch) {
     requireLocalSession();
     const folderId = decodeURIComponent(folderMatch[1]);
-    const meta = getLocalMeta();
+    const meta = await getLocalMeta();
     const folder = meta.folders.find((f) => f.id === folderId);
     if (!folder) throw makeError('폴더를 찾을 수 없습니다.', 404);
 
@@ -670,7 +746,7 @@ export async function handleLocalApiRequest<T = unknown>(
         folder.parentId = nextParent;
       }
       folder.updatedAt = new Date().toISOString();
-      saveLocalMeta(meta);
+      await saveLocalMeta(meta);
       return { folder } as T;
     }
 
@@ -683,7 +759,7 @@ export async function handleLocalApiRequest<T = unknown>(
       }
       meta.files = meta.files.filter((f) => !desc.has(f.folderId));
       meta.folders = meta.folders.filter((f) => !desc.has(f.id));
-      saveLocalMeta(meta);
+      await saveLocalMeta(meta);
       return { ok: true } as T;
     }
   }
@@ -691,20 +767,24 @@ export async function handleLocalApiRequest<T = unknown>(
   // ---- Files ----
   if (pathname === '/api/files' && method === 'GET') {
     requireLocalSession();
-    const meta = getLocalMeta();
-    await warmBlobUrls(meta.files);
+    const meta = await getLocalMeta();
+    const validFiles = await warmAndVerifyFiles(meta);
     const folderId = parsedUrl.searchParams.get('folderId') || '';
-    const includeSub = parsedUrl.searchParams.get('includeSubfolders') === 'true';
-    const q = (parsedUrl.searchParams.get('q') || '').trim().toLowerCase();
+    const recursive = parsedUrl.searchParams.get('recursive') !== 'false' && parsedUrl.searchParams.get('includeSubfolders') !== 'false';
+    const typeFilter = parsedUrl.searchParams.get('type') || 'all';
+    const search = (parsedUrl.searchParams.get('search') || parsedUrl.searchParams.get('q') || '').trim().toLowerCase();
     const sort = parsedUrl.searchParams.get('sort') || 'date_desc';
 
-    let list = [...meta.files];
+    let list = [...validFiles];
     if (folderId) {
-      const allowed = includeSub ? collectDescendants(meta.folders, folderId) : new Set([folderId]);
+      const allowed = recursive ? collectDescendants(meta.folders, folderId) : new Set([folderId]);
       list = list.filter((f) => allowed.has(f.folderId));
     }
-    if (q) {
-      list = list.filter((f) => f.name.toLowerCase().includes(q) || f.originalName.toLowerCase().includes(q));
+    if (typeFilter === 'image' || typeFilter === 'video' || typeFilter === 'other') {
+      list = list.filter((f) => f.kind === typeFilter);
+    }
+    if (search) {
+      list = list.filter((f) => f.name.toLowerCase().includes(search) || f.originalName.toLowerCase().includes(search));
     }
     list.sort((a, b) => {
       if (sort === 'date_asc') return a.createdAt.localeCompare(b.createdAt);
@@ -723,7 +803,7 @@ export async function handleLocalApiRequest<T = unknown>(
     const body = parseJsonBody(options.body);
     const fileIds = Array.isArray(body.fileIds) ? body.fileIds.map(String) : [];
     const targetFolderId = String(body.targetFolderId || '');
-    const meta = getLocalMeta();
+    const meta = await getLocalMeta();
     if (!meta.folders.some((f) => f.id === targetFolderId)) {
       throw makeError('대상 폴더를 찾을 수 없습니다.', 404);
     }
@@ -735,7 +815,7 @@ export async function handleLocalApiRequest<T = unknown>(
         f.updatedAt = now;
       }
     }
-    saveLocalMeta(meta);
+    await saveLocalMeta(meta);
     return { ok: true } as T;
   }
 
@@ -743,7 +823,7 @@ export async function handleLocalApiRequest<T = unknown>(
     requireLocalSession();
     const body = parseJsonBody(options.body);
     const fileIds = new Set(Array.isArray(body.fileIds) ? body.fileIds.map(String) : []);
-    const meta = getLocalMeta();
+    const meta = await getLocalMeta();
     for (const f of meta.files) {
       if (fileIds.has(f.id)) {
         revokeCachedUrls(f.id);
@@ -751,7 +831,7 @@ export async function handleLocalApiRequest<T = unknown>(
       }
     }
     meta.files = meta.files.filter((f) => !fileIds.has(f.id));
-    saveLocalMeta(meta);
+    await saveLocalMeta(meta);
     return { ok: true } as T;
   }
 
@@ -759,7 +839,7 @@ export async function handleLocalApiRequest<T = unknown>(
   if (fileMatch) {
     requireLocalSession();
     const fileId = decodeURIComponent(fileMatch[1]);
-    const meta = getLocalMeta();
+    const meta = await getLocalMeta();
     const idx = meta.files.findIndex((f) => f.id === fileId);
     if (idx === -1) throw makeError('파일을 찾을 수 없습니다.', 404);
     const file = meta.files[idx];
@@ -773,7 +853,7 @@ export async function handleLocalApiRequest<T = unknown>(
         file.folderId = body.folderId;
       }
       file.updatedAt = new Date().toISOString();
-      saveLocalMeta(meta);
+      await saveLocalMeta(meta);
       const { blobKey: _ignored, ...rest } = file;
       return { file: rest } as T;
     }
@@ -782,7 +862,7 @@ export async function handleLocalApiRequest<T = unknown>(
       revokeCachedUrls(file.id);
       await deleteBlob(file.blobKey);
       meta.files.splice(idx, 1);
-      saveLocalMeta(meta);
+      await saveLocalMeta(meta);
       return { ok: true } as T;
     }
   }
@@ -865,17 +945,19 @@ export async function handleLocalApiRequest<T = unknown>(
       const part = rec.chunks.get(i);
       if (part) ordered.push(part);
     }
+    pendingUploads.delete(uploadId);
     const blob = new Blob(ordered, { type: rec.mimeType || 'application/octet-stream' });
     const fileId = `m-${makeUuid()}`;
     const blobKey = `blob-${fileId}`;
+    await requestPersistentStorage();
     await putBlob(blobKey, blob);
+
     const objUrl = URL.createObjectURL(blob);
     objectUrlCache.set(fileId, objUrl);
-    pendingUploads.delete(uploadId);
 
     const kind = inferKind(rec.mimeType, rec.fileName);
     const now = new Date().toISOString();
-    const meta = getLocalMeta();
+    const meta = await getLocalMeta();
     const fileRec: MediaItem & { blobKey: string } = {
       id: fileId,
       folderId: rec.folderId,
@@ -889,7 +971,7 @@ export async function handleLocalApiRequest<T = unknown>(
       blobKey,
     };
     meta.files.unshift(fileRec);
-    saveLocalMeta(meta);
+    await saveLocalMeta(meta);
 
     if (kind === 'video') {
       void generateLocalVideoPoster(fileId, objUrl);
@@ -929,7 +1011,8 @@ export async function handleLocalApiRequest<T = unknown>(
   // ---- Storage ----
   if (pathname === '/api/storage' && method === 'GET') {
     requireLocalSession();
-    const meta = getLocalMeta();
+    const meta = await getLocalMeta();
+    await warmAndVerifyFiles(meta);
     let imageBytes = 0;
     let videoBytes = 0;
     let otherBytes = 0;
@@ -971,10 +1054,10 @@ export async function handleLocalApiRequest<T = unknown>(
   if (pathname === '/api/storage/config' && method === 'PATCH') {
     requireLocalSession();
     const body = parseJsonBody(options.body);
-    const meta = getLocalMeta();
+    const meta = await getLocalMeta();
     if (typeof body.label === 'string' && body.label.trim()) {
       meta.storageLabel = body.label.trim().slice(0, 60);
-      saveLocalMeta(meta);
+      await saveLocalMeta(meta);
     }
     return { ok: true, storageConfig: { label: meta.storageLabel } } as T;
   }

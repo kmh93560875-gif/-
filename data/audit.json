@@ -1,5 +1,21 @@
 [
   {
+    "id": "f8fafef8-b213-4cd3-aee2-a8a5e9ccddff",
+    "timestamp": "2026-12-29T17:46:18.305Z",
+    "action": "logout",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1",
+    "detail": "관리자 로그아웃"
+  },
+  {
+    "id": "1eeb73f2-c8fa-4cd8-afe2-b08005e635a3",
+    "timestamp": "2026-12-29T17:46:17.967Z",
+    "action": "login_success",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1",
+    "detail": "관리자 로그인 성공"
+  },
+  {
     "id": "a3c403a7-e859-4021-bad5-6338dabd9c5a",
     "timestamp": "2026-12-29T17:39:41.684Z",
     "action": "logout",
