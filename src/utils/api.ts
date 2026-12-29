@@ -111,7 +111,9 @@ export async function apiFetch<T = unknown>(
       payload = await res.json();
     } catch {
       if (res.status === 404 || res.status === 405) {
-        payload = { error: `서버 인증 API에 연결할 수 없습니다. (${res.status}) 최신 버전으로 다시 배포해 주세요.` };
+        payload = {
+          error: `백엔드 서버가 실행되지 않은 배포 환경입니다. (${res.status}) 로그인·업로드·60fps 영상 재생을 사용하려면 Node.js 서버(server.ts)가 함께 실행되는 환경으로 접속 또는 배포해 주세요.`,
+        };
       } else if (res.status >= 500) {
         payload = { error: `서버 응답 오류가 발생했습니다. (${res.status}) 잠시 후 다시 시도해 주세요.` };
       } else {
