@@ -1,5 +1,61 @@
 [
   {
+    "id": "0ef23a2d-f6da-4b66-9fc7-1515e77445b1",
+    "timestamp": "2026-12-29T17:30:09.205Z",
+    "action": "logout",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1",
+    "detail": "관리자 로그아웃"
+  },
+  {
+    "id": "a28f1840-8056-435e-85c3-44967c0b8383",
+    "timestamp": "2026-12-29T17:30:09.048Z",
+    "action": "login_success",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1",
+    "detail": "관리자 로그인 성공"
+  },
+  {
+    "id": "8ce80ddd-d492-4a3b-b41a-ba1dc69eddf8",
+    "timestamp": "2026-12-29T17:30:08.968Z",
+    "action": "logout",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1",
+    "detail": "관리자 로그아웃"
+  },
+  {
+    "id": "4be8b914-e19b-4d62-946e-48eea500f4b9",
+    "timestamp": "2026-12-29T17:30:08.638Z",
+    "action": "login_success",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1",
+    "detail": "관리자 로그인 성공"
+  },
+  {
+    "id": "8f16de8c-eca3-43ea-90e9-42b6c4f3968d",
+    "timestamp": "2026-12-29T17:30:01.624Z",
+    "action": "login_success",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1",
+    "detail": "관리자 로그인 성공"
+  },
+  {
+    "id": "fc674ee0-b70d-4a6c-ab88-204aabe6b224",
+    "timestamp": "2026-12-29T17:28:11.175Z",
+    "action": "logout",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1",
+    "detail": "관리자 로그아웃"
+  },
+  {
+    "id": "7ab86afc-a36d-4cd0-a236-2ce1bf3e20be",
+    "timestamp": "2026-12-29T17:28:10.997Z",
+    "action": "login_success",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1",
+    "detail": "관리자 로그인 성공"
+  },
+  {
     "id": "a893ab0d-7dbf-4412-be08-121a1ef739a2",
     "timestamp": "2026-12-29T17:09:24.252Z",
     "action": "logout",

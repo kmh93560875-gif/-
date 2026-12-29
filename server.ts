@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
-import { createServer as createViteServer } from 'vite';
 import { buildOtpAuthUri, generateTotpSecret, verifyTotpCode } from './server/totp.ts';
 import {
   generatePosterImage,
@@ -18,15 +19,33 @@ import type { MediaProbeInfo, TranscodeJobState } from './server/media.ts';
 
 dotenv.config();
 
+const APP_ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+
+function resolveWritableDataDir(preferredDir: string): string {
+  try {
+    fs.mkdirSync(preferredDir, { recursive: true });
+    const probe = path.join(preferredDir, `.write-probe-${process.pid}`);
+    fs.writeFileSync(probe, 'ok', 'utf8');
+    fs.unlinkSync(probe);
+    return preferredDir;
+  } catch {
+    const fallback = path.join(os.tmpdir(), 'my-private-cloud-data');
+    fs.mkdirSync(fallback, { recursive: true });
+    console.warn(`[MY PRIVATE CLOUD] ${preferredDir} is not writable; using fallback ${fallback}`);
+    return fallback;
+  }
+}
+
+const DATA_DIR = resolveWritableDataDir(path.resolve(process.env.DATA_ROOT || path.join(APP_ROOT, 'data')));
 const STORAGE_ROOT = path.resolve(process.env.STORAGE_ROOT || path.join(DATA_DIR, 'storage'));
 const UPLOADS_ROOT = path.resolve(path.join(DATA_DIR, 'uploads'));
 const CACHE_ROOT = path.resolve(path.join(DATA_DIR, 'transcode-cache'));
-const SEED_ROOT = path.resolve(path.join(DATA_DIR, 'seed'));
+const SEED_ROOT = path.resolve(path.join(APP_ROOT, 'data', 'seed'));
 const AUTH_FILE = path.join(DATA_DIR, 'auth.json');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
+const REVOKED_FILE = path.join(DATA_DIR, 'revoked.json');
 const AUDIT_FILE = path.join(DATA_DIR, 'audit.json');
 const UPLOADS_META_FILE = path.join(DATA_DIR, 'uploads.json');
 
@@ -35,7 +54,6 @@ const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCKOUT_MS = 1000 * 60 * 15; // 15 minutes
 const DEFAULT_CAPACITY_BYTES = Number(process.env.STORAGE_CAPACITY_BYTES || 8 * 1024 * 1024 * 1024 * 1024); // 8 TB example
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 const DEFAULT_USERNAME = process.env.ADMIN_USERNAME || 'gyu357';
 const DEFAULT_PASSWORD = process.env.ADMIN_PASSWORD || 'gyu357';
@@ -44,6 +62,7 @@ interface AuthRecord {
   username: string;
   passwordHash: string;
   salt: string;
+  sessionSecret?: string;
   totpEnabled: boolean;
   totpSecret: string | null;
   totpPendingSecret: string | null;
@@ -148,10 +167,16 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(STORAGE_ROOT, { recursive: true });
 fs.mkdirSync(UPLOADS_ROOT, { recursive: true });
 
-function writeJsonAtomic(filePath: string, data: unknown): void {
-  const tempPath = `${filePath}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tempPath, filePath);
+function writeJsonAtomic(filePath: string, data: unknown): boolean {
+  try {
+    const tempPath = `${filePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tempPath, filePath);
+    return true;
+  } catch (err) {
+    console.error(`[MY PRIVATE CLOUD] Failed to write ${filePath}:`, err);
+    return false;
+  }
 }
 
 function readJsonSafe<T>(filePath: string, fallback: T): T {
@@ -185,25 +210,125 @@ function hashSessionToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-function createMediaTicket(sessionTokenHash: string): string {
-  const sig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(`media:${sessionTokenHash}`)
-    .digest('hex');
-  return `${sessionTokenHash.slice(0, 24)}.${sig}`;
+function getPasswordVersion(): string {
+  return crypto.createHash('sha256').update(`${authRecord.username}:${authRecord.passwordHash}`).digest('hex').slice(0, 16);
 }
 
-function verifyMediaTicket(ticket: string, sessions: SessionRecord[]): SessionRecord | null {
+function getSessionSecret(): string {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) {
+    return process.env.SESSION_SECRET;
+  }
+  if (authRecord.sessionSecret && authRecord.sessionSecret.length >= 32) {
+    return authRecord.sessionSecret;
+  }
+  // Persist a strong random secret in auth.json so restarts & instances share verification
+  const generated = crypto.randomBytes(32).toString('hex');
+  authRecord.sessionSecret = generated;
+  saveAuth();
+  return generated;
+}
+
+interface SignedSessionPayload {
+  sid: string;
+  u: string;
+  p: string;
+  iat: number;
+  exp: number;
+}
+
+function createSignedSessionToken(username: string, expiresAt: number): { token: string; tokenHash: string; sid: string } {
+  const sid = crypto.randomBytes(16).toString('hex');
+  const payload: SignedSessionPayload = {
+    sid,
+    u: username,
+    p: getPasswordVersion(),
+    iat: Date.now(),
+    exp: expiresAt,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', getSessionSecret()).update(`sess:${encoded}`).digest('base64url');
+  const token = `v1.${encoded}.${sig}`;
+  return { token, tokenHash: hashSessionToken(token), sid };
+}
+
+function verifySignedSessionToken(token: string): { payload: SignedSessionPayload; tokenHash: string } | null {
+  if (!token.startsWith('v1.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, encoded, providedSig] = parts;
+  if (!encoded || !providedSig) return null;
+  const expectedSig = crypto.createHmac('sha256', getSessionSecret()).update(`sess:${encoded}`).digest('base64url');
+  if (!safeStringEqual(providedSig, expectedSig)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SignedSessionPayload;
+    if (!payload || typeof payload.exp !== 'number' || payload.exp <= Date.now()) return null;
+    if (typeof payload.u !== 'string' || !safeStringEqual(payload.u, authRecord.username)) return null;
+    if (typeof payload.p !== 'string' || !safeStringEqual(payload.p, getPasswordVersion())) return null;
+    const tokenHash = hashSessionToken(token);
+    if (isSessionRevoked(tokenHash)) return null;
+    return { payload, tokenHash };
+  } catch {
+    return null;
+  }
+}
+
+function createMediaTicket(sessionTokenHash: string): string {
+  const exp = Date.now() + SESSION_TTL_MS;
+  const payload = Buffer.from(
+    JSON.stringify({ h: sessionTokenHash.slice(0, 24), p: getPasswordVersion(), exp }),
+    'utf8'
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`media:${payload}`)
+    .digest('base64url');
+  return `m1.${payload}.${sig}`;
+}
+
+function verifyMediaTicket(ticket: string, activeSessions: SessionRecord[]): SessionRecord | null {
+  if (ticket.startsWith('m1.')) {
+    const parts = ticket.split('.');
+    if (parts.length !== 3) return null;
+    const [, payloadB64, providedSig] = parts;
+    if (!payloadB64 || !providedSig) return null;
+    const expectedSig = crypto
+      .createHmac('sha256', getSessionSecret())
+      .update(`media:${payloadB64}`)
+      .digest('base64url');
+    if (!safeStringEqual(providedSig, expectedSig)) return null;
+    try {
+      const data = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+        h: string;
+        p: string;
+        exp: number;
+      };
+      if (!data || typeof data.exp !== 'number' || data.exp <= Date.now()) return null;
+      if (typeof data.p !== 'string' || !safeStringEqual(data.p, getPasswordVersion())) return null;
+      if (revokedSessions.some((r) => r.tokenHash.startsWith(data.h))) return null;
+      return {
+        tokenHash: data.h,
+        username: authRecord.username,
+        createdAt: Date.now(),
+        expiresAt: data.exp,
+        ip: 'ticket',
+        userAgent: 'media',
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  // Legacy ticket format fallback
   const parts = ticket.split('.');
   if (parts.length !== 2) return null;
   const [prefix, providedSig] = parts;
   if (!prefix || !providedSig) return null;
   const now = Date.now();
-  for (const s of sessions) {
+  for (const s of activeSessions) {
     if (s.expiresAt <= now) continue;
     if (!s.tokenHash.startsWith(prefix)) continue;
     const expectedSig = crypto
-      .createHmac('sha256', SESSION_SECRET)
+      .createHmac('sha256', getSessionSecret())
       .update(`media:${s.tokenHash}`)
       .digest('hex');
     if (safeStringEqual(providedSig, expectedSig)) {
@@ -235,8 +360,15 @@ function isHttpsRequest(req: Request): boolean {
   return req.secure;
 }
 
+function isCrossSiteRequest(req: Request): boolean {
+  const dest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+  const site = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  return dest === 'iframe' || site === 'cross-site';
+}
+
 function setSessionCookie(req: Request, res: Response, token: string): void {
   const secure = isHttpsRequest(req);
+  const crossSite = isCrossSiteRequest(req);
   const maxAge = Math.floor(SESSION_TTL_MS / 1000);
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
@@ -244,8 +376,10 @@ function setSessionCookie(req: Request, res: Response, token: string): void {
     'HttpOnly',
     `Max-Age=${maxAge}`,
   ];
-  if (secure) {
+  if (secure && crossSite) {
     parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else if (secure) {
+    parts.push('Secure', 'SameSite=Lax');
   } else {
     parts.push('SameSite=Lax');
   }
@@ -254,14 +388,17 @@ function setSessionCookie(req: Request, res: Response, token: string): void {
 
 function clearSessionCookie(req: Request, res: Response): void {
   const secure = isHttpsRequest(req);
+  const crossSite = isCrossSiteRequest(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
     'Max-Age=0',
   ];
-  if (secure) {
+  if (secure && crossSite) {
     parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else if (secure) {
+    parts.push('Secure', 'SameSite=Lax');
   } else {
     parts.push('SameSite=Lax');
   }
@@ -364,6 +501,10 @@ function getSafeServeMime(record: FileRecord): { mime: string; forceDownload: bo
 function loadOrInitAuth(): AuthRecord {
   const existing = readJsonSafe<AuthRecord | null>(AUTH_FILE, null);
   if (existing && existing.username && existing.passwordHash && existing.salt) {
+    if (!existing.sessionSecret || existing.sessionSecret.length < 32) {
+      existing.sessionSecret = crypto.randomBytes(32).toString('hex');
+      writeJsonAtomic(AUTH_FILE, existing);
+    }
     return existing;
   }
   const now = new Date().toISOString();
@@ -372,6 +513,7 @@ function loadOrInitAuth(): AuthRecord {
     username: DEFAULT_USERNAME,
     passwordHash: hashPassword(DEFAULT_PASSWORD, salt),
     salt,
+    sessionSecret: crypto.randomBytes(32).toString('hex'),
     totpEnabled: false,
     totpSecret: null,
     totpPendingSecret: null,
@@ -472,6 +614,9 @@ let db = loadOrInitDb();
 let sessions: SessionRecord[] = readJsonSafe<SessionRecord[]>(SESSIONS_FILE, []).filter(
   (s) => s.expiresAt > Date.now()
 );
+let revokedSessions: Array<{ tokenHash: string; expiresAt: number }> = readJsonSafe<
+  Array<{ tokenHash: string; expiresAt: number }>
+>(REVOKED_FILE, []).filter((r) => r.expiresAt > Date.now());
 let auditLog: AuditRecord[] = readJsonSafe<AuditRecord[]>(AUDIT_FILE, []);
 let uploadSessions: UploadSessionRecord[] = readJsonSafe<UploadSessionRecord[]>(UPLOADS_META_FILE, []);
 
@@ -489,6 +634,23 @@ function saveAuth(): void {
 function saveSessions(): void {
   sessions = sessions.filter((s) => s.expiresAt > Date.now());
   writeJsonAtomic(SESSIONS_FILE, sessions);
+}
+
+function saveRevokedSessions(): void {
+  revokedSessions = revokedSessions.filter((r) => r.expiresAt > Date.now()).slice(-200);
+  writeJsonAtomic(REVOKED_FILE, revokedSessions);
+}
+
+function isSessionRevoked(tokenHash: string): boolean {
+  const now = Date.now();
+  return revokedSessions.some((r) => r.expiresAt > now && safeStringEqual(r.tokenHash, tokenHash));
+}
+
+function revokeSessionHash(tokenHash: string): void {
+  if (!isSessionRevoked(tokenHash)) {
+    revokedSessions.push({ tokenHash, expiresAt: Date.now() + SESSION_TTL_MS });
+    saveRevokedSessions();
+  }
 }
 
 function saveUploadsMeta(): void {
@@ -582,6 +744,17 @@ function validateCsrfIfCookie(req: Request): boolean {
 }
 
 function findActiveSession(token: string): SessionRecord | null {
+  const signed = verifySignedSessionToken(token);
+  if (signed) {
+    return {
+      tokenHash: signed.tokenHash,
+      username: signed.payload.u,
+      createdAt: signed.payload.iat,
+      expiresAt: signed.payload.exp,
+      ip: 'signed',
+      userAgent: 'session',
+    };
+  }
   const tokenHash = hashSessionToken(token);
   const now = Date.now();
   const match = sessions.find((s) => safeStringEqual(s.tokenHash, tokenHash) && s.expiresAt > now);
@@ -969,14 +1142,14 @@ async function startServer() {
     }
 
     resetFailedAttempts(ip);
-    const token = crypto.randomBytes(32).toString('hex');
-    const tokenHash = hashSessionToken(token);
     const now = Date.now();
+    const expiresAt = now + SESSION_TTL_MS;
+    const { token, tokenHash } = createSignedSessionToken(authRecord.username, expiresAt);
     const session: SessionRecord = {
       tokenHash,
       username: authRecord.username,
       createdAt: now,
-      expiresAt: now + SESSION_TTL_MS,
+      expiresAt,
       ip,
       userAgent: String(req.headers['user-agent'] || '').slice(0, 180),
     };
@@ -999,6 +1172,7 @@ async function startServer() {
     const { token } = extractAuthToken(req);
     if (token) {
       const tokenHash = hashSessionToken(token);
+      revokeSessionHash(tokenHash);
       sessions = sessions.filter((s) => !safeStringEqual(s.tokenHash, tokenHash));
       saveSessions();
     }
@@ -1042,16 +1216,28 @@ async function startServer() {
     authRecord.updatedAt = new Date().toISOString();
     saveAuth();
 
-    // Rotate out other active sessions
-    const currentHash = req.session?.tokenHash;
-    sessions = sessions
-      .filter((s) => currentHash && safeStringEqual(s.tokenHash, currentHash))
-      .map((s) => ({ ...s, username: authRecord.username }));
+    // Rotate out other active sessions and issue fresh signed token for current admin
+    const now = Date.now();
+    const expiresAt = now + SESSION_TTL_MS;
+    const { token: freshToken, tokenHash: freshHash } = createSignedSessionToken(authRecord.username, expiresAt);
+    sessions = [
+      {
+        tokenHash: freshHash,
+        username: authRecord.username,
+        createdAt: now,
+        expiresAt,
+        ip: getClientIp(req),
+        userAgent: String(req.headers['user-agent'] || '').slice(0, 180),
+      },
+    ];
     saveSessions();
+    setSessionCookie(req, res, freshToken);
 
     appendAudit('credentials_changed', req, '관리자 계정 정보 변경');
     res.json({
       ok: true,
+      token: freshToken,
+      mediaTicket: createMediaTicket(freshHash),
       username: authRecord.username,
       passwordChangedFromDefault: authRecord.passwordChangedFromDefault,
     });
@@ -1928,15 +2114,29 @@ async function startServer() {
     res.status(404).json({ error: '요청한 API 경로를 찾을 수 없습니다.' });
   });
 
+  // JSON error handler for API routes so malformed JSON / unexpected errors never return HTML 500
+  app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api/')) {
+      console.error(`[API Error] ${req.method} ${req.path}:`, err.message);
+      if (!res.headersSent) {
+        res.status(500).json({ error: '서버 요청 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.' });
+      }
+      return;
+    }
+    next(err);
+  });
+
   // Frontend serving (Vite dev middleware in dev, dist static in prod)
-  if (process.env.NODE_ENV === 'production') {
-    const distDir = path.resolve(process.cwd(), 'dist');
+  const distDir = path.resolve(APP_ROOT, 'dist');
+  const isProd = process.env.NODE_ENV === 'production' || (process.env.DISABLE_HMR === undefined && fs.existsSync(path.join(distDir, 'index.html')) && process.env.NODE_ENV !== 'development');
+  if (isProd && fs.existsSync(path.join(distDir, 'index.html'))) {
     app.use(express.static(distDir, { index: false }));
     app.get('*', (_req, res) => {
       res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1945,7 +2145,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`MY PRIVATE CLOUD server listening on http://localhost:${PORT}`);
+    console.log(`MY PRIVATE CLOUD server listening on http://localhost:${PORT} (mode=${isProd ? 'production' : 'development'}, data=${DATA_DIR})`);
   });
 }
 

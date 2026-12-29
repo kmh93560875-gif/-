@@ -24,7 +24,9 @@ export default function App() {
     try {
       const res = await apiFetch<AuthStatus>('/api/auth/status');
       if (res.authenticated && res.mediaTicket) {
-        setAuthMemory(null, res.mediaTicket);
+        setAuthMemory(undefined, res.mediaTicket);
+      } else if (!res.authenticated) {
+        clearAuthMemory();
       }
       setAuth(res);
     } catch {

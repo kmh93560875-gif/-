@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Check, Copy, KeyRound, ShieldCheck, ShieldAlert } from 'lucide-react';
 import type { AuditEntry, AuthStatus } from '../types';
-import { apiFetch } from '../utils/api';
+import { apiFetch, setAuthMemory } from '../utils/api';
 import { formatDate } from '../utils/format';
 
 interface SecuritySettingsViewProps {
@@ -68,6 +68,8 @@ export function SecuritySettingsView({ auth, onAuthUpdated }: SecuritySettingsVi
     try {
       const res = await apiFetch<{
         ok: boolean;
+        token?: string;
+        mediaTicket?: string;
         username: string;
         passwordChangedFromDefault: boolean;
       }>('/api/auth/change-credentials', {
@@ -78,9 +80,13 @@ export function SecuritySettingsView({ auth, onAuthUpdated }: SecuritySettingsVi
           newPassword: newPassword || undefined,
         }),
       });
+      if (res.token || res.mediaTicket) {
+        setAuthMemory(res.token, res.mediaTicket);
+      }
       onAuthUpdated({
         username: res.username,
         passwordChangedFromDefault: res.passwordChangedFromDefault,
+        ...(res.mediaTicket ? { mediaTicket: res.mediaTicket } : {}),
       });
       setCurrentPassword('');
       setNewPassword('');

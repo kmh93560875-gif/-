@@ -1,1 +1,10 @@
-[]
+[
+  {
+    "tokenHash": "1b94f0318ea2221c507eb60243bdb193b42279e618885628dff4c8e57fc456e8",
+    "username": "gyu357",
+    "createdAt": 1798565401622,
+    "expiresAt": 1799170201622,
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1"
+  }
+]
