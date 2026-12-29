@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { Check, HardDrive, Infinity as InfinityIcon } from 'lucide-react';
 import type { StorageSummary } from '../types';
 import { apiFetch } from '../utils/api';
+import { isStaticFallbackMode } from '../utils/localFallback';
 import { formatBytes } from '../utils/format';
 
 interface StorageViewProps {
@@ -59,6 +60,12 @@ export function StorageView({ storage, onRefreshStorage }: StorageViewProps) {
           용량 상한 없이 무제한으로 사진·동영상 원본을 보관합니다. (실제 물리 디스크 확장에 따라 자유롭게 증가)
         </p>
       </div>
+
+      {isStaticFallbackMode() && (
+        <div className="rounded-xl border border-amber-300/60 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+          현재 배포 링크는 서버 없이 실행되는 <strong>이 기기 브라우저 전용 저장(IndexedDB)</strong> 상태입니다. 같은 브라우저에서 새로고침·재로그인해도 유지되지만, PC에서 올린 파일은 휴대폰에 자동 공유되지 않습니다. PC↔휴대폰 영구 동기화를 위해서는 공용 클라우드 저장소(R2/S3/GCS)와 Node.js 서버 연결이 필요합니다.
+        </div>
+      )}
 
       {/* Unlimited Storage Overview */}
       <section className="rounded-2xl bg-white dark:bg-[#141417] border border-slate-200 dark:border-white/10 p-6 space-y-6">
