@@ -40,7 +40,7 @@ import type {
   UploadTask,
   ViewMode,
 } from '../types';
-import { apiFetch, getMediaDownloadUrl, getMediaPosterUrl, getMediaRawUrl } from '../utils/api';
+import { apiFetch, getMediaDownloadUrl, getMediaPosterUrl, getMediaRawUrl, triggerMediaDownload } from '../utils/api';
 import { formatBytes, formatShortDate, getFileExtension } from '../utils/format';
 import { FolderTree } from './FolderTree';
 import { UploadQueueDrawer } from './UploadQueueDrawer';
@@ -231,7 +231,7 @@ export function ExplorerWorkspace({
       const idx = videoFiles.findIndex((v) => v.id === item.id);
       if (idx !== -1) setVideoViewerIndex(idx);
     } else {
-      window.location.href = getMediaDownloadUrl(item.id);
+      triggerMediaDownload(item.id, item.originalName || item.name);
     }
   };
 
@@ -1153,16 +1153,18 @@ export function ExplorerWorkspace({
                               />
                             ) : item.kind === 'video' ? (
                               <div className="relative h-full w-full bg-zinc-950 flex items-center justify-center">
-                                <img
-                                  src={getMediaPosterUrl(item.id)}
-                                  alt={item.name}
-                                  loading="lazy"
-                                  referrerPolicy="no-referrer"
-                                  onError={(e) => {
-                                    e.currentTarget.style.display = 'none';
-                                  }}
-                                  className="h-full w-full object-cover opacity-85 transition-transform duration-200 group-hover:scale-[1.03]"
-                                />
+                                {getMediaPosterUrl(item.id) && (
+                                  <img
+                                    src={getMediaPosterUrl(item.id)}
+                                    alt={item.name}
+                                    loading="lazy"
+                                    referrerPolicy="no-referrer"
+                                    onError={(e) => {
+                                      e.currentTarget.style.display = 'none';
+                                    }}
+                                    className="h-full w-full object-cover opacity-85 transition-transform duration-200 group-hover:scale-[1.03]"
+                                  />
+                                )}
                                 <div className="absolute inset-0 bg-black/25 flex items-center justify-center">
                                   <div className="h-11 w-11 rounded-full bg-black/65 border border-white/25 flex items-center justify-center text-white">
                                     <Play className="h-5 w-5 ml-0.5" />

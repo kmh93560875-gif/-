@@ -1,3 +1,11 @@
+import {
+  enableStaticFallbackMode,
+  getLocalMediaUrl,
+  getLocalPosterUrl,
+  handleLocalApiRequest,
+  isStaticFallbackMode,
+} from './localFallback';
+
 const TOKEN_STORAGE_KEY = 'mpc_auth_token';
 const TICKET_STORAGE_KEY = 'mpc_media_ticket';
 
@@ -44,16 +52,31 @@ export function clearAuthMemory(): void {
 }
 
 export function getMediaRawUrl(fileId: string): string {
+  if (isStaticFallbackMode()) return getLocalMediaUrl(fileId);
   const base = `/api/media/${encodeURIComponent(fileId)}/raw`;
   return memoryMediaTicket ? `${base}?ticket=${encodeURIComponent(memoryMediaTicket)}` : base;
 }
 
 export function getMediaDownloadUrl(fileId: string): string {
+  if (isStaticFallbackMode()) return getLocalMediaUrl(fileId);
   const base = `/api/media/${encodeURIComponent(fileId)}/download`;
   return memoryMediaTicket ? `${base}?ticket=${encodeURIComponent(memoryMediaTicket)}` : base;
 }
 
+export function triggerMediaDownload(fileId: string, fileName: string): void {
+  const url = getMediaDownloadUrl(fileId);
+  if (!url) return;
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
 export function getMediaStreamUrl(fileId: string, startSec?: number): string {
+  if (isStaticFallbackMode()) return getLocalMediaUrl(fileId);
   const base = `/api/media/${encodeURIComponent(fileId)}/stream`;
   const params = new URLSearchParams();
   if (memoryMediaTicket) params.set('ticket', memoryMediaTicket);
@@ -63,6 +86,7 @@ export function getMediaStreamUrl(fileId: string, startSec?: number): string {
 }
 
 export function getMediaTranscodeStreamUrl(fileId: string, startSec?: number): string {
+  if (isStaticFallbackMode()) return getLocalMediaUrl(fileId);
   const base = `/api/media/${encodeURIComponent(fileId)}/transcode-stream`;
   const params = new URLSearchParams();
   if (memoryMediaTicket) params.set('ticket', memoryMediaTicket);
@@ -72,11 +96,13 @@ export function getMediaTranscodeStreamUrl(fileId: string, startSec?: number): s
 }
 
 export function getMediaHlsUrl(fileId: string): string {
+  if (isStaticFallbackMode()) return getLocalMediaUrl(fileId);
   const base = `/api/media/${encodeURIComponent(fileId)}/hls/index.m3u8`;
   return memoryMediaTicket ? `${base}?ticket=${encodeURIComponent(memoryMediaTicket)}` : base;
 }
 
 export function getMediaPosterUrl(fileId: string): string {
+  if (isStaticFallbackMode()) return getLocalPosterUrl(fileId);
   const base = `/api/media/${encodeURIComponent(fileId)}/poster`;
   return memoryMediaTicket ? `${base}?ticket=${encodeURIComponent(memoryMediaTicket)}` : base;
 }
@@ -85,6 +111,10 @@ export async function apiFetch<T = unknown>(
   url: string,
   options: RequestInit = {}
 ): Promise<T> {
+  if (isStaticFallbackMode()) {
+    return handleLocalApiRequest<T>(url, options);
+  }
+
   const headers = new Headers(options.headers);
   headers.set('X-Requested-With', 'my-private-cloud');
   if (memoryToken) {
@@ -98,23 +128,42 @@ export async function apiFetch<T = unknown>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(url, {
-    cache: 'no-store',
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      cache: 'no-store',
+      ...options,
+      headers,
+      credentials: 'include',
+    });
+  } catch (networkErr) {
+    // Only fall back on auth endpoints if network cannot reach backend
+    if (url.startsWith('/api/auth/status') || url.startsWith('/api/auth/login')) {
+      enableStaticFallbackMode();
+      return handleLocalApiRequest<T>(url, options);
+    }
+    throw networkErr;
+  }
 
   if (!res.ok) {
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const isJson = contentType.includes('application/json');
+
+    // Non-JSON 404/405 proves the host is serving static files without server.ts
+    if (
+      !isJson &&
+      (res.status === 404 || res.status === 405) &&
+      (url.startsWith('/api/auth/status') || url.startsWith('/api/auth/login'))
+    ) {
+      enableStaticFallbackMode();
+      return handleLocalApiRequest<T>(url, options);
+    }
+
     let payload: { error?: string; [key: string]: unknown } = {};
     try {
       payload = await res.json();
     } catch {
-      if (res.status === 404 || res.status === 405) {
-        payload = {
-          error: `백엔드 서버가 실행되지 않은 배포 환경입니다. (${res.status}) 로그인·업로드·60fps 영상 재생을 사용하려면 Node.js 서버(server.ts)가 함께 실행되는 환경으로 접속 또는 배포해 주세요.`,
-        };
-      } else if (res.status >= 500) {
+      if (res.status >= 500) {
         payload = { error: `서버 응답 오류가 발생했습니다. (${res.status}) 잠시 후 다시 시도해 주세요.` };
       } else {
         payload = { error: `요청 처리에 실패했습니다. (${res.status})` };
@@ -133,5 +182,12 @@ export async function apiFetch<T = unknown>(
   if (contentType.includes('application/json')) {
     return (await res.json()) as T;
   }
+
+  // If a static SPA rewrite answered /api/auth/status with 200 text/html index.html
+  if (url.startsWith('/api/auth/status') || url.startsWith('/api/auth/login')) {
+    enableStaticFallbackMode();
+    return handleLocalApiRequest<T>(url, options);
+  }
+
   return undefined as T;
 }
