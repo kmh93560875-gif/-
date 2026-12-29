@@ -1,0 +1,122 @@
+{
+  "folders": [
+    {
+      "id": "f-photos",
+      "name": "01. 사진",
+      "description": "사진 파일",
+      "parentId": null,
+      "createdAt": "2026-12-29T16:41:18.400Z",
+      "updatedAt": "2026-12-29T16:41:18.400Z"
+    },
+    {
+      "id": "f-videos",
+      "name": "02. 동영상",
+      "description": "동영상 파일",
+      "parentId": null,
+      "createdAt": "2026-12-29T16:41:18.400Z",
+      "updatedAt": "2026-12-29T16:41:18.400Z"
+    },
+    {
+      "id": "f-daily",
+      "name": "03. 일상",
+      "description": "일상 기록",
+      "parentId": null,
+      "createdAt": "2026-12-29T16:41:18.400Z",
+      "updatedAt": "2026-12-29T16:41:18.400Z"
+    },
+    {
+      "id": "f-travel",
+      "name": "04. 여행",
+      "description": "여행 사진 및 영상",
+      "parentId": null,
+      "createdAt": "2026-12-29T16:41:18.400Z",
+      "updatedAt": "2026-12-29T16:41:18.400Z"
+    },
+    {
+      "id": "f-family",
+      "name": "05. 가족",
+      "description": "개인 기록",
+      "parentId": null,
+      "createdAt": "2026-12-29T16:41:18.400Z",
+      "updatedAt": "2026-12-29T16:41:18.400Z"
+    },
+    {
+      "id": "f-private",
+      "name": "06. 개인 보관",
+      "description": "기타 파일",
+      "parentId": null,
+      "createdAt": "2026-12-29T16:41:18.400Z",
+      "updatedAt": "2026-12-29T16:41:18.400Z"
+    }
+  ],
+  "files": [
+    {
+      "id": "m-f1cfe2f4-9f07-40d5-bc4c-d93f49642062",
+      "folderId": "f-videos",
+      "name": "[4K] INFINITE FANMEETING 〈무한대집회 V〉 다시 돌아와 2026 Ver. MV VCR_1080p.mp4",
+      "originalName": "[4K] INFINITE FANMEETING 〈무한대집회 V〉 다시 돌아와 2026 Ver. MV VCR_1080p.mp4",
+      "diskName": "756e96cf-4c7c-4e76-9a0e-401f8cac6c1d.mp4",
+      "mimeType": "video/mp4",
+      "kind": "video",
+      "size": 82632967,
+      "createdAt": "2026-12-29T16:51:33.870Z",
+      "updatedAt": "2026-12-29T16:51:33.870Z"
+    },
+    {
+      "id": "m-7cac937c-fe1b-4270-bae0-335550235212",
+      "folderId": "f-photos",
+      "name": "비 오는 저녁 골목.jpg",
+      "originalName": "rainy_evening_alley.jpg",
+      "diskName": "6d6547a9-b7aa-4d9b-ad79-b25b3d329db7.jpg",
+      "mimeType": "image/jpeg",
+      "kind": "image",
+      "size": 848550,
+      "createdAt": "2026-12-29T14:41:18.401Z",
+      "updatedAt": "2026-12-29T14:41:18.401Z",
+      "isSample": true
+    },
+    {
+      "id": "m-ecc47ba8-a3fa-4aae-a547-7938f392d13c",
+      "folderId": "f-daily",
+      "name": "창가 모닝 커피.jpg",
+      "originalName": "morning_coffee_window.jpg",
+      "diskName": "3141ec92-64c9-47d8-9ef3-4899b8102b48.jpg",
+      "mimeType": "image/jpeg",
+      "kind": "image",
+      "size": 802385,
+      "createdAt": "2026-12-28T14:41:18.402Z",
+      "updatedAt": "2026-12-28T14:41:18.402Z",
+      "isSample": true
+    },
+    {
+      "id": "m-8e482475-eed2-4458-8012-a628eeae8624",
+      "folderId": "f-travel",
+      "name": "해안 절벽 노을.jpg",
+      "originalName": "busan_coastal_sunset.jpg",
+      "diskName": "c06b86d4-c331-4adc-b720-547b90fbf14a.jpg",
+      "mimeType": "image/jpeg",
+      "kind": "image",
+      "size": 947516,
+      "createdAt": "2026-12-26T16:41:18.402Z",
+      "updatedAt": "2026-12-26T16:41:18.402Z",
+      "isSample": true
+    },
+    {
+      "id": "m-cf5740a6-3319-4d58-a778-344dc83f1515",
+      "folderId": "f-travel",
+      "name": "새벽 산능선 안개.jpg",
+      "originalName": "misty_mountain_dawn.jpg",
+      "diskName": "78982ce5-07e2-4514-a444-6ca59bc4a125.jpg",
+      "mimeType": "image/jpeg",
+      "kind": "image",
+      "size": 804069,
+      "createdAt": "2026-12-25T16:41:18.403Z",
+      "updatedAt": "2026-12-25T16:41:18.403Z",
+      "isSample": true
+    }
+  ],
+  "storageConfig": {
+    "label": "개인 저장소 HDD (확장형)",
+    "capacityBytes": 8796093022208
+  }
+}

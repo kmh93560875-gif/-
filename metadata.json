@@ -1,0 +1,6 @@
+{
+  "name": "MY PRIVATE CLOUD",
+  "description": "관리자 1인 전용 개인 미디어 저장소 및 사진·동영상 감상 서버",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

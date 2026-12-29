@@ -1,0 +1,58 @@
+[
+  {
+    "id": "a893ab0d-7dbf-4412-be08-121a1ef739a2",
+    "timestamp": "2026-12-29T17:09:24.252Z",
+    "action": "logout",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1",
+    "detail": "관리자 로그아웃"
+  },
+  {
+    "id": "1de6b351-0b93-4239-9272-963575241aa9",
+    "timestamp": "2026-12-29T17:09:20.296Z",
+    "action": "login_success",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1",
+    "detail": "관리자 로그인 성공"
+  },
+  {
+    "id": "c4998a3e-b424-46d3-8c93-5aaf9a8617a0",
+    "timestamp": "2026-12-29T16:55:40.953Z",
+    "action": "logout",
+    "ip": "127.0.0.1",
+    "userAgent": "node",
+    "detail": "관리자 로그아웃"
+  },
+  {
+    "id": "b7bd2517-b9ad-4f4a-b75e-2aee68425039",
+    "timestamp": "2026-12-29T16:55:37.668Z",
+    "action": "login_success",
+    "ip": "127.0.0.1",
+    "userAgent": "node",
+    "detail": "관리자 로그인 성공"
+  },
+  {
+    "id": "d7960b6d-9b58-4b10-ac96-fc850b5b6cab",
+    "timestamp": "2026-12-29T16:41:21.151Z",
+    "action": "logout",
+    "ip": "127.0.0.1",
+    "userAgent": "node",
+    "detail": "관리자 로그아웃"
+  },
+  {
+    "id": "a6e01d8f-59ef-4344-b2cf-ddd59727be64",
+    "timestamp": "2026-12-29T16:41:21.124Z",
+    "action": "login_success",
+    "ip": "127.0.0.1",
+    "userAgent": "node",
+    "detail": "관리자 로그인 성공"
+  },
+  {
+    "id": "2d52f7d7-a4e1-42c9-911a-21ab481c6da7",
+    "timestamp": "2026-12-29T16:41:21.053Z",
+    "action": "login_failed",
+    "ip": "127.0.0.1",
+    "userAgent": "node",
+    "detail": "잘못된 계정 정보 (누적 1/5)"
+  }
+]
