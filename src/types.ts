@@ -91,6 +91,7 @@ export interface StorageSummary {
   otherCount: number;
   folderCount: number;
   totalFileCount: number;
+  storageBackend?: 'r2' | 'local';
 }
 
 export interface UploadTask {

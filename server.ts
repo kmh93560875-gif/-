@@ -16,6 +16,19 @@ import {
   waitForFile,
 } from './server/media.ts';
 import type { MediaProbeInfo, TranscodeJobState } from './server/media.ts';
+import {
+  isR2Configured,
+  mediaObjectKey,
+  metaObjectKey,
+  posterObjectKey,
+  r2DeleteObject,
+  r2EnsureLocalFile,
+  r2GetJson,
+  r2GetObjectStream,
+  r2HeadObject,
+  r2PutFile,
+  r2PutJson,
+} from './server/r2.ts';
 
 dotenv.config();
 
@@ -623,12 +636,114 @@ let uploadSessions: UploadSessionRecord[] = readJsonSafe<UploadSessionRecord[]>(
 const lockoutsByIp = new Map<string, LockoutState>();
 let globalLockout: LockoutState = { failedCount: 0, lockedUntil: 0 };
 
+const r2MetaChains = new Map<string, Promise<void>>();
+let lastR2SyncAt = 0;
+
+function pushMetaToR2(name: 'db.json' | 'auth.json' | 'revoked.json' | 'audit.json', data: unknown): void {
+  if (!isR2Configured()) return;
+  const snapshot = JSON.parse(JSON.stringify(data));
+  const prev = r2MetaChains.get(name) || Promise.resolve();
+  const next = prev
+    .then(() => r2PutJson(metaObjectKey(name), snapshot))
+    .catch((err) => {
+      console.error(`[R2] Failed to sync _meta/${name}:`, (err as Error).message);
+    });
+  r2MetaChains.set(name, next);
+}
+
+async function initR2State(): Promise<void> {
+  if (!isR2Configured()) return;
+  try {
+    const remoteAuth = await r2GetJson<AuthRecord>(metaObjectKey('auth.json'));
+    if (remoteAuth && remoteAuth.username && remoteAuth.passwordHash && remoteAuth.salt) {
+      authRecord = remoteAuth;
+      writeJsonAtomic(AUTH_FILE, authRecord);
+    } else {
+      await r2PutJson(metaObjectKey('auth.json'), authRecord);
+    }
+
+    const remoteDb = await r2GetJson<DatabaseRecord>(metaObjectKey('db.json'));
+    if (remoteDb && Array.isArray(remoteDb.folders) && Array.isArray(remoteDb.files)) {
+      db = remoteDb;
+      writeJsonAtomic(DB_FILE, db);
+    } else {
+      // Seed clean initial folders into new R2 bucket (no broken local-only sample pointers)
+      const now = new Date().toISOString();
+      db = {
+        folders: [
+          { id: 'f-photos', name: '01. 사진', description: '사진 파일', parentId: null, createdAt: now, updatedAt: now },
+          { id: 'f-videos', name: '02. 동영상', description: '동영상 파일', parentId: null, createdAt: now, updatedAt: now },
+          { id: 'f-daily', name: '03. 일상', description: '일상 기록', parentId: null, createdAt: now, updatedAt: now },
+          { id: 'f-travel', name: '04. 여행', description: '여행 사진 및 영상', parentId: null, createdAt: now, updatedAt: now },
+          { id: 'f-family', name: '05. 가족', description: '개인 기록', parentId: null, createdAt: now, updatedAt: now },
+          { id: 'f-private', name: '06. 개인 보관', description: '기타 파일', parentId: null, createdAt: now, updatedAt: now },
+        ],
+        files: [],
+        storageConfig: {
+          label: 'Cloudflare R2 영구 저장소',
+          capacityBytes: DEFAULT_CAPACITY_BYTES,
+        },
+      };
+      writeJsonAtomic(DB_FILE, db);
+      await r2PutJson(metaObjectKey('db.json'), db);
+    }
+
+    const remoteRevoked = await r2GetJson<Array<{ tokenHash: string; expiresAt: number }>>(metaObjectKey('revoked.json'));
+    if (Array.isArray(remoteRevoked)) {
+      revokedSessions = remoteRevoked.filter((r) => r.expiresAt > Date.now());
+      writeJsonAtomic(REVOKED_FILE, revokedSessions);
+    }
+
+    const remoteAudit = await r2GetJson<AuditRecord[]>(metaObjectKey('audit.json'));
+    if (Array.isArray(remoteAudit)) {
+      auditLog = remoteAudit.slice(0, 120);
+      writeJsonAtomic(AUDIT_FILE, auditLog);
+    }
+    lastR2SyncAt = Date.now();
+    console.log('[R2] Cloudflare R2 영구 저장소 연결 및 메타데이터 동기화 완료');
+  } catch (err) {
+    console.error('[R2] Initial sync failed:', (err as Error).message);
+  }
+}
+
+async function syncFromR2IfNeeded(force = false): Promise<void> {
+  if (!isR2Configured()) return;
+  if (!force && Date.now() - lastR2SyncAt < 3000) return;
+  lastR2SyncAt = Date.now();
+  try {
+    const remoteDb = await r2GetJson<DatabaseRecord>(metaObjectKey('db.json'));
+    if (remoteDb && Array.isArray(remoteDb.folders) && Array.isArray(remoteDb.files)) {
+      db = remoteDb;
+      writeJsonAtomic(DB_FILE, db);
+    }
+  } catch {
+    // keep current in-memory db on transient error
+  }
+}
+
+function getR2SourceCachePath(diskName: string): string | null {
+  return resolveInside(CACHE_ROOT, `r2-src-${path.basename(diskName)}`);
+}
+
+async function ensureMediaSourceLocal(item: FileRecord): Promise<string | null> {
+  const localPath = resolveInside(STORAGE_ROOT, item.diskName);
+  if (localPath && fs.existsSync(localPath) && fs.statSync(localPath).size > 0) {
+    return localPath;
+  }
+  if (!isR2Configured()) return null;
+  const cachePath = getR2SourceCachePath(item.diskName);
+  if (!cachePath) return null;
+  return r2EnsureLocalFile(mediaObjectKey(item.diskName), cachePath);
+}
+
 function saveDb(): void {
   writeJsonAtomic(DB_FILE, db);
+  pushMetaToR2('db.json', db);
 }
 
 function saveAuth(): void {
   writeJsonAtomic(AUTH_FILE, authRecord);
+  pushMetaToR2('auth.json', authRecord);
 }
 
 function saveSessions(): void {
@@ -639,6 +754,7 @@ function saveSessions(): void {
 function saveRevokedSessions(): void {
   revokedSessions = revokedSessions.filter((r) => r.expiresAt > Date.now()).slice(-200);
   writeJsonAtomic(REVOKED_FILE, revokedSessions);
+  pushMetaToR2('revoked.json', revokedSessions);
 }
 
 function isSessionRevoked(tokenHash: string): boolean {
@@ -668,6 +784,7 @@ function appendAudit(action: AuditRecord['action'], req: Request, detail: string
   };
   auditLog = [entry, ...auditLog].slice(0, 120);
   writeJsonAtomic(AUDIT_FILE, auditLog);
+  pushMetaToR2('audit.json', auditLog);
 }
 
 function getLockoutState(ip: string): { locked: boolean; remainingSeconds: number; failedAttempts: number } {
@@ -887,7 +1004,7 @@ function cleanupMediaCache(fileId: string): void {
 }
 
 async function ensureVideoProbed(item: FileRecord): Promise<MediaProbeInfo> {
-  const filePath = resolveInside(STORAGE_ROOT, item.diskName);
+  const filePath = await ensureMediaSourceLocal(item);
   if (!filePath || !fs.existsSync(filePath)) {
     return {
       container: 'unknown',
@@ -946,7 +1063,7 @@ async function processTranscodeQueue(): Promise<void> {
     void processTranscodeQueue();
     return;
   }
-  const inputPath = resolveInside(STORAGE_ROOT, item.diskName);
+  const inputPath = await ensureMediaSourceLocal(item);
   const outputPath = resolveInside(CACHE_ROOT, getCompatMp4Name(nextId));
   if (!inputPath || !outputPath || !fs.existsSync(inputPath)) {
     transcodeJobs.set(nextId, { status: 'error', progress: 0, error: '원본 파일을 찾을 수 없습니다.' });
@@ -1015,7 +1132,38 @@ function streamFileWithRange(req: Request, res: Response, filePath: string, mime
   fs.createReadStream(filePath).pipe(res);
 }
 
+async function streamR2ObjectWithRange(
+  req: Request,
+  res: Response,
+  item: FileRecord,
+  mime: string,
+  encodedName: string,
+  forceDownload = false
+): Promise<boolean> {
+  const obj = await r2GetObjectStream(mediaObjectKey(item.diskName), req.headers.range);
+  if (!obj) return false;
+  res.status(obj.statusCode);
+  res.setHeader('Content-Type', mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.setHeader(
+    'Content-Disposition',
+    forceDownload
+      ? `attachment; filename*=UTF-8''${encodedName}`
+      : `inline; filename*=UTF-8''${encodedName}`
+  );
+  if (obj.contentRange) res.setHeader('Content-Range', obj.contentRange);
+  if (obj.contentLength !== undefined) res.setHeader('Content-Length', String(obj.contentLength));
+  obj.stream.pipe(res);
+  req.on('close', () => {
+    try { obj.stream.destroy(); } catch {}
+  });
+  return true;
+}
+
 async function startServer() {
+  await initR2State();
   const app = express();
   app.set('trust proxy', true);
   app.disable('x-powered-by');
@@ -1296,42 +1444,64 @@ async function startServer() {
     res.json({ logs: auditLog });
   });
 
-  // Protected media streaming with HTTP 206 Range support
-  app.get('/api/media/:id/raw', requireMediaAuth, (req, res) => {
+  // Protected media streaming with HTTP 206 Range support (local disk or Cloudflare R2)
+  app.get('/api/media/:id/raw', requireMediaAuth, async (req, res) => {
+    await syncFromR2IfNeeded();
     const item = db.files.find((f) => f.id === req.params.id);
     if (!item) {
       res.status(404).json({ error: '파일을 찾을 수 없습니다.' });
       return;
     }
-    const filePath = resolveInside(STORAGE_ROOT, item.diskName);
-    if (!filePath || !fs.existsSync(filePath)) {
-      res.status(404).json({ error: '디스크에 파일이 존재하지 않습니다.' });
-      return;
-    }
-
     const { mime, forceDownload } = getSafeServeMime(item);
     const encodedName = encodeURIComponent(sanitizeFileName(item.name));
-    streamFileWithRange(req, res, filePath, mime, encodedName, forceDownload);
+    const filePath = resolveInside(STORAGE_ROOT, item.diskName);
+    if (filePath && fs.existsSync(filePath)) {
+      streamFileWithRange(req, res, filePath, mime, encodedName, forceDownload);
+      return;
+    }
+    if (isR2Configured()) {
+      const ok = await streamR2ObjectWithRange(req, res, item, mime, encodedName, forceDownload);
+      if (ok) return;
+    }
+    res.status(404).json({ error: '저장소에서 파일을 찾을 수 없습니다.' });
   });
 
-  // Poster thumbnail for video items (generated & cached via FFmpeg)
+  // Poster thumbnail for video items (generated & cached via FFmpeg + R2)
   app.get('/api/media/:id/poster', requireMediaAuth, async (req, res) => {
+    await syncFromR2IfNeeded();
     const item = db.files.find((f) => f.id === req.params.id && f.kind === 'video');
     if (!item) {
       res.status(404).json({ error: '동영상을 찾을 수 없습니다.' });
       return;
     }
     const posterPath = resolveInside(CACHE_ROOT, getPosterName(item.id));
-    const inputPath = resolveInside(STORAGE_ROOT, item.diskName);
-    if (!posterPath || !inputPath || !fs.existsSync(inputPath)) {
+    if (!posterPath) {
       res.status(404).end();
       return;
     }
     if (!fs.existsSync(posterPath) || fs.statSync(posterPath).size === 0) {
+      if (isR2Configured()) {
+        const fetched = await r2EnsureLocalFile(posterObjectKey(item.id), posterPath);
+        if (fetched) {
+          res.setHeader('Content-Type', 'image/jpeg');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'private, max-age=3600');
+          fs.createReadStream(fetched).pipe(res);
+          return;
+        }
+      }
+      const inputPath = await ensureMediaSourceLocal(item);
+      if (!inputPath || !fs.existsSync(inputPath)) {
+        res.status(404).end();
+        return;
+      }
       const ok = await generatePosterImage(inputPath, posterPath, item.duration ?? null);
       if (!ok) {
         res.status(404).end();
         return;
+      }
+      if (isR2Configured()) {
+        void r2PutFile(posterObjectKey(item.id), posterPath, 'image/jpeg').catch(() => {});
       }
     }
     res.setHeader('Content-Type', 'image/jpeg');
@@ -1342,6 +1512,7 @@ async function startServer() {
 
   // Probe codec info & background MP4 compatibility conversion status
   app.get('/api/media/:id/transcode-status', requireMediaAuth, async (req, res) => {
+    await syncFromR2IfNeeded();
     const item = db.files.find((f) => f.id === req.params.id && f.kind === 'video');
     if (!item) {
       res.status(404).json({ error: '동영상을 찾을 수 없습니다.' });
@@ -1400,14 +1571,10 @@ async function startServer() {
 
   // Universal Range-capable MP4 streaming (serves compatible original or cached H.264/AAC MP4)
   app.get('/api/media/:id/stream', requireMediaAuth, async (req, res) => {
+    await syncFromR2IfNeeded();
     const item = db.files.find((f) => f.id === req.params.id && f.kind === 'video');
     if (!item) {
       res.status(404).json({ error: '동영상을 찾을 수 없습니다.' });
-      return;
-    }
-    const inputPath = resolveInside(STORAGE_ROOT, item.diskName);
-    if (!inputPath || !fs.existsSync(inputPath)) {
-      res.status(404).json({ error: '디스크에 파일이 존재하지 않습니다.' });
       return;
     }
 
@@ -1416,6 +1583,21 @@ async function startServer() {
 
     if (compatPath && fs.existsSync(compatPath) && fs.statSync(compatPath).size > 0) {
       streamFileWithRange(req, res, compatPath, 'video/mp4', encodedName, false);
+      return;
+    }
+
+    const localInput = resolveInside(STORAGE_ROOT, item.diskName);
+    const hasLocal = Boolean(localInput && fs.existsSync(localInput));
+
+    if (!hasLocal && isR2Configured() && item.browserCompatible) {
+      const { mime } = getSafeServeMime(item);
+      const ok = await streamR2ObjectWithRange(req, res, item, mime, encodedName, false);
+      if (ok) return;
+    }
+
+    const inputPath = await ensureMediaSourceLocal(item);
+    if (!inputPath || !fs.existsSync(inputPath)) {
+      res.status(404).json({ error: '저장소에서 파일을 찾을 수 없습니다.' });
       return;
     }
 
@@ -1468,14 +1650,15 @@ async function startServer() {
 
   // Live fragmented MP4 transcode stream for PC browsers (instant seek via ?start=sec)
   app.get('/api/media/:id/transcode-stream', requireMediaAuth, async (req, res) => {
+    await syncFromR2IfNeeded();
     const item = db.files.find((f) => f.id === req.params.id && f.kind === 'video');
     if (!item) {
       res.status(404).json({ error: '동영상을 찾을 수 없습니다.' });
       return;
     }
-    const inputPath = resolveInside(STORAGE_ROOT, item.diskName);
+    const inputPath = await ensureMediaSourceLocal(item);
     if (!inputPath || !fs.existsSync(inputPath)) {
-      res.status(404).json({ error: '디스크에 파일이 존재하지 않습니다.' });
+      res.status(404).json({ error: '저장소에서 파일을 찾을 수 없습니다.' });
       return;
     }
     const probe = await ensureVideoProbed(item);
@@ -1506,12 +1689,13 @@ async function startServer() {
 
   // Native HLS streaming for iPhone Safari (plays MKV/AVI/HEVC/AC3 inline without downloading!)
   app.get('/api/media/:id/hls/index.m3u8', requireMediaAuth, async (req, res) => {
+    await syncFromR2IfNeeded();
     const item = db.files.find((f) => f.id === req.params.id && f.kind === 'video');
     if (!item) {
       res.status(404).json({ error: '동영상을 찾을 수 없습니다.' });
       return;
     }
-    const inputPath = resolveInside(STORAGE_ROOT, item.diskName);
+    const inputPath = await ensureMediaSourceLocal(item);
     const hlsDir = resolveInside(CACHE_ROOT, getHlsDirName(item.id));
     if (!inputPath || !hlsDir || !fs.existsSync(inputPath)) {
       res.status(404).json({ error: '파일을 찾을 수 없습니다.' });
@@ -1591,28 +1775,34 @@ async function startServer() {
     fs.createReadStream(segPath).pipe(res);
   });
 
-  app.get('/api/media/:id/download', requireMediaAuth, (req, res) => {
+  app.get('/api/media/:id/download', requireMediaAuth, async (req, res) => {
+    await syncFromR2IfNeeded();
     const item = db.files.find((f) => f.id === req.params.id);
     if (!item) {
       res.status(404).json({ error: '파일을 찾을 수 없습니다.' });
       return;
     }
+    const encodedName = encodeURIComponent(sanitizeFileName(item.name));
     const filePath = resolveInside(STORAGE_ROOT, item.diskName);
-    if (!filePath || !fs.existsSync(filePath)) {
-      res.status(404).json({ error: '디스크에 파일이 존재하지 않습니다.' });
+    if (filePath && fs.existsSync(filePath)) {
+      const stat = fs.statSync(filePath);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodedName}`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      fs.createReadStream(filePath).pipe(res);
       return;
     }
-    const stat = fs.statSync(filePath);
-    const encodedName = encodeURIComponent(sanitizeFileName(item.name));
-    res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('Content-Length', String(stat.size));
-    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodedName}`);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    fs.createReadStream(filePath).pipe(res);
+    if (isR2Configured()) {
+      const ok = await streamR2ObjectWithRange(req, res, item, 'application/octet-stream', encodedName, true);
+      if (ok) return;
+    }
+    res.status(404).json({ error: '저장소에서 파일을 찾을 수 없습니다.' });
   });
 
   // Folder APIs
-  app.get('/api/folders', requireAuth, (_req, res) => {
+  app.get('/api/folders', requireAuth, async (_req, res) => {
+    await syncFromR2IfNeeded();
     res.json({ folders: buildFolderSummaries() });
   });
 
@@ -1691,6 +1881,14 @@ async function startServer() {
     for (const file of filesToDelete) {
       unlinkSafe(file.diskName, STORAGE_ROOT);
       cleanupMediaCache(file.id);
+      if (isR2Configured()) {
+        const srcCache = getR2SourceCachePath(file.diskName);
+        if (srcCache && fs.existsSync(srcCache)) {
+          try { fs.unlinkSync(srcCache); } catch {}
+        }
+        void r2DeleteObject(mediaObjectKey(file.diskName));
+        void r2DeleteObject(posterObjectKey(file.id));
+      }
     }
     db.files = db.files.filter((f) => !idsToDelete.has(f.folderId));
     db.folders = db.folders.filter((f) => !idsToDelete.has(f.id));
@@ -1699,17 +1897,20 @@ async function startServer() {
   });
 
   // Files listing & search
-  app.get('/api/files', requireAuth, (req, res) => {
+  app.get('/api/files', requireAuth, async (req, res) => {
+    await syncFromR2IfNeeded();
     const folderId = typeof req.query.folderId === 'string' && req.query.folderId !== 'all' ? req.query.folderId : null;
     const recursive = req.query.recursive === 'true';
     const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
     const typeFilter = typeof req.query.type === 'string' ? req.query.type : 'all';
     const sort = typeof req.query.sort === 'string' ? req.query.sort : 'date_desc';
 
-    let items = db.files.filter((f) => {
-      const fp = resolveInside(STORAGE_ROOT, f.diskName);
-      return Boolean(fp && fs.existsSync(fp));
-    });
+    let items = isR2Configured()
+      ? [...db.files]
+      : db.files.filter((f) => {
+          const fp = resolveInside(STORAGE_ROOT, f.diskName);
+          return Boolean(fp && fs.existsSync(fp));
+        });
     if (folderId) {
       if (recursive) {
         const ids = collectDescendantFolderIds(folderId);
@@ -1820,6 +2021,14 @@ async function startServer() {
     for (const file of toRemove) {
       unlinkSafe(file.diskName, STORAGE_ROOT);
       cleanupMediaCache(file.id);
+      if (isR2Configured()) {
+        const srcCache = getR2SourceCachePath(file.diskName);
+        if (srcCache && fs.existsSync(srcCache)) {
+          try { fs.unlinkSync(srcCache); } catch {}
+        }
+        void r2DeleteObject(mediaObjectKey(file.diskName));
+        void r2DeleteObject(posterObjectKey(file.id));
+      }
     }
     db.files = db.files.filter((f) => !idSet.has(f.id));
     saveDb();
@@ -1834,6 +2043,14 @@ async function startServer() {
     }
     unlinkSafe(file.diskName, STORAGE_ROOT);
     cleanupMediaCache(file.id);
+    if (isR2Configured()) {
+      const srcCache = getR2SourceCachePath(file.diskName);
+      if (srcCache && fs.existsSync(srcCache)) {
+        try { fs.unlinkSync(srcCache); } catch {}
+      }
+      void r2DeleteObject(mediaObjectKey(file.diskName));
+      void r2DeleteObject(posterObjectKey(file.id));
+    }
     db.files = db.files.filter((f) => f.id !== req.params.id);
     saveDb();
     res.json({ ok: true });
@@ -1959,7 +2176,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/uploads/:uploadId/complete', requireAuth, (req, res) => {
+  app.post('/api/uploads/:uploadId/complete', requireAuth, async (req, res) => {
     const rec = uploadSessions.find((u) => u.uploadId === req.params.uploadId);
     if (!rec) {
       res.status(404).json({ error: '업로드 세션을 찾을 수 없습니다.' });
@@ -1976,14 +2193,45 @@ async function startServer() {
     }
     const rawExt = path.extname(rec.fileName).toLowerCase().replace(/[^a-z0-9.]/g, '').slice(0, 10);
     const diskName = `${crypto.randomUUID()}${rawExt}`;
-    const dstPath = resolveInside(STORAGE_ROOT, diskName);
-    if (!dstPath) {
-      res.status(400).json({ error: '저장 경로 검증에 실패했습니다.' });
-      return;
+    const stat = fs.statSync(tempPath);
+    const kind = inferKind(rec.mimeType, rec.fileName);
+
+    let localAnalysisPath: string | null = null;
+    if (isR2Configured()) {
+      try {
+        await r2PutFile(mediaObjectKey(diskName), tempPath, rec.mimeType || 'application/octet-stream');
+        const verified = await r2HeadObject(mediaObjectKey(diskName));
+        if (!verified.exists || verified.size !== stat.size) {
+          res.status(502).json({ error: 'Cloudflare R2 업로드 검증에 실패했습니다. 잠시 후 다시 시도해 주세요.' });
+          return;
+        }
+        if (kind === 'video') {
+          const cachePath = getR2SourceCachePath(diskName);
+          if (cachePath) {
+            fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+            fs.renameSync(tempPath, cachePath);
+            localAnalysisPath = cachePath;
+          } else {
+            fs.unlinkSync(tempPath);
+          }
+        } else {
+          fs.unlinkSync(tempPath);
+        }
+      } catch (err) {
+        console.error('[R2] Upload failed:', (err as Error).message);
+        res.status(502).json({ error: 'Cloudflare R2 저장에 실패했습니다. 환경 변수 설정과 버킷 권한을 확인해 주세요.' });
+        return;
+      }
+    } else {
+      const dstPath = resolveInside(STORAGE_ROOT, diskName);
+      if (!dstPath) {
+        res.status(400).json({ error: '저장 경로 검증에 실패했습니다.' });
+        return;
+      }
+      fs.renameSync(tempPath, dstPath);
+      localAnalysisPath = dstPath;
     }
 
-    fs.renameSync(tempPath, dstPath);
-    const stat = fs.statSync(dstPath);
     const now = new Date().toISOString();
     const fileRecord: FileRecord = {
       id: `m-${crypto.randomUUID()}`,
@@ -1992,25 +2240,38 @@ async function startServer() {
       originalName: rec.fileName,
       diskName,
       mimeType: rec.mimeType,
-      kind: inferKind(rec.mimeType, rec.fileName),
+      kind,
       size: stat.size,
       createdAt: now,
       updatedAt: now,
     };
     db.files.unshift(fileRecord);
-    saveDb();
+    writeJsonAtomic(DB_FILE, db);
+    if (isR2Configured()) {
+      try {
+        await r2PutJson(metaObjectKey('db.json'), db);
+        lastR2SyncAt = Date.now();
+      } catch (err) {
+        console.error('[R2] Failed to persist db.json after upload:', (err as Error).message);
+        res.status(502).json({ error: '파일은 업로드됐지만 목록 동기화에 실패했습니다.' });
+        return;
+      }
+    }
 
     uploadSessions = uploadSessions.filter((u) => u.uploadId !== rec.uploadId);
     saveUploadsMeta();
 
     // Auto-probe videos, generate poster thumbnail, and queue universal MP4 cache if needed
-    if (fileRecord.kind === 'video') {
+    if (fileRecord.kind === 'video' && localAnalysisPath) {
       void (async () => {
         try {
           const probe = await ensureVideoProbed(fileRecord);
           const posterPath = resolveInside(CACHE_ROOT, getPosterName(fileRecord.id));
           if (posterPath) {
-            await generatePosterImage(dstPath, posterPath, probe.duration);
+            const ok = await generatePosterImage(localAnalysisPath!, posterPath, probe.duration);
+            if (ok && isR2Configured()) {
+              await r2PutFile(posterObjectKey(fileRecord.id), posterPath, 'image/jpeg').catch(() => {});
+            }
           }
           if (!probe.browserCompatible) {
             enqueueBackgroundTranscode(fileRecord.id);
@@ -2047,7 +2308,8 @@ async function startServer() {
   });
 
   // Storage summary & config
-  app.get('/api/storage', requireAuth, (_req, res) => {
+  app.get('/api/storage', requireAuth, async (_req, res) => {
+    await syncFromR2IfNeeded();
     let imageBytes = 0;
     let videoBytes = 0;
     let otherBytes = 0;
@@ -2083,6 +2345,7 @@ async function startServer() {
       usedBytes: imageBytes + videoBytes + otherBytes,
       capacityBytes: null,
       unlimited: true,
+      storageBackend: isR2Configured() ? 'r2' : 'local',
       storageLabel: db.storageConfig.label,
       hostTotalBytes,
       hostFreeBytes,

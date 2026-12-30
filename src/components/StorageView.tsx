@@ -61,9 +61,31 @@ export function StorageView({ storage, onRefreshStorage }: StorageViewProps) {
         </p>
       </div>
 
-      {isStaticFallbackMode() && (
+      {isStaticFallbackMode() ? (
         <div className="rounded-xl border border-amber-300/60 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
-          현재 배포 링크는 서버 없이 실행되는 <strong>이 기기 브라우저 전용 저장(IndexedDB)</strong> 상태입니다. 같은 브라우저에서 새로고침·재로그인해도 유지되지만, PC에서 올린 파일은 휴대폰에 자동 공유되지 않습니다. PC↔휴대폰 영구 동기화를 위해서는 공용 클라우드 저장소(R2/S3/GCS)와 Node.js 서버 연결이 필요합니다.
+          현재 배포 링크는 서버 없이 실행되는 <strong>이 기기 브라우저 전용 저장(IndexedDB)</strong> 상태입니다. 같은 브라우저에서 새로고침·재로그인해도 유지되지만, PC에서 올린 파일은 휴대폰에 자동 공유되지 않습니다. PC↔휴대폰 영구 동기화를 위해서는 Node.js 서버(<code className="font-mono">server.ts</code>)와 Cloudflare R2 환경변수 연결이 필요합니다.
+        </div>
+      ) : storage?.storageBackend === 'r2' ? (
+        <div className="rounded-xl border border-emerald-300/60 dark:border-emerald-500/30 bg-emerald-50/80 dark:bg-emerald-500/10 px-4 py-3 text-xs text-emerald-900 dark:text-emerald-200 flex items-center gap-2 leading-relaxed">
+          <Check className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+          <span>
+            <strong>Cloudflare R2 영구 저장소 연결됨</strong> — 업로드한 사진·동영상·폴더·계정 정보가 영구 보관되며, 서버 재시작이나 재배포 후에도 PC와 휴대폰에서 동일하게 유지됩니다.
+          </span>
+        </div>
+      ) : (
+        <div className="rounded-xl border border-blue-200 dark:border-blue-500/30 bg-blue-50/80 dark:bg-blue-500/10 px-4 py-3.5 text-xs text-blue-950 dark:text-blue-200 space-y-1.5 leading-relaxed">
+          <div className="font-semibold">
+            Cloudflare R2 영구 저장소 연결 대기 중 (현재 임시 서버 디스크 사용)
+          </div>
+          <p>
+            호스팅 환경변수(Secrets)에 아래 4개 값을 등록하고 서버를 재시작하면 즉시 영구 저장·PC↔휴대폰 동기화가 활성화됩니다.
+          </p>
+          <div className="font-mono text-[11px] flex flex-wrap gap-x-3 gap-y-1 pt-0.5 text-blue-900 dark:text-blue-100">
+            <span>R2_ACCOUNT_ID</span>
+            <span>R2_ACCESS_KEY_ID</span>
+            <span>R2_SECRET_ACCESS_KEY</span>
+            <span>R2_BUCKET_NAME</span>
+          </div>
         </div>
       )}
 
